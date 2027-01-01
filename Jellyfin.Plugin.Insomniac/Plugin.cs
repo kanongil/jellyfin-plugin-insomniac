@@ -50,7 +50,9 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages, IDisposable
     private readonly SemaphoreSlim _syncLock = new(1, 1);
 
     private IServicePublisher? _servicePublisher;
-    private int _activeTasks;
+    private readonly object _taskSync = new();
+    private Timer? _taskReconcileTimer;
+    private bool _taskInhibited;
     private MdnsConfig? _mdnsConfig;
 
     /// <summary>
@@ -91,6 +93,14 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages, IDisposable
 
         taskManager.TaskExecuting += OnTaskExecuting;
         taskManager.TaskCompleted += OnTaskCompleted;
+
+        // Reconcile against actual task states periodically so a missed or
+        // unbalanced event can never leave the sleep assertion held forever.
+        _taskReconcileTimer = new Timer(
+            _ => ReconcileTaskInhibitor(),
+            null,
+            TimeSpan.FromSeconds(10),
+            TimeSpan.FromSeconds(60));
 
         _startedCallback = hostApplicationLifetime.ApplicationStarted.Register(OnApplicationStarted);
         _shutdownCallback = hostApplicationLifetime.ApplicationStopping.Register(OnApplicationStopping);
@@ -177,21 +187,52 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages, IDisposable
         HandleUserActivity(e.Session);
     }
 
+    private bool HasRunningTasks()
+    {
+        return _taskManager.ScheduledTasks.Any(
+            t => t.State is TaskState.Running or TaskState.Cancelling);
+    }
+
+    /// <summary>
+    /// Keeps the task sleep inhibition in sync with the actual task states,
+    /// instead of relying on a balanced TaskExecuting/TaskCompleted counter.
+    /// </summary>
+    private void ReconcileTaskInhibitor()
+    {
+        bool running = HasRunningTasks();
+
+        lock (_taskSync)
+        {
+            if (running == _taskInhibited)
+            {
+                return;
+            }
+
+            _taskInhibited = running;
+
+            if (running)
+            {
+                _logger.LogInformation("Inhibiting idle sleep for running scheduled task(s)");
+                _taskIdleInhibitor.Inhibit();
+            }
+            else
+            {
+                _logger.LogInformation("Releasing idle sleep inhibition; no scheduled tasks running");
+                _taskIdleInhibitor.UnInhibit();
+            }
+        }
+    }
+
     private void OnTaskExecuting(object? sender, GenericEventArgs<IScheduledTaskWorker> e)
     {
         _logger.LogDebug("TaskExecuting: {0}", e.Argument.Name);
-
-        _activeTasks++;
-        _taskIdleInhibitor.Inhibit();
+        ReconcileTaskInhibitor();
     }
 
     private void OnTaskCompleted(object? sender, TaskCompletionEventArgs e)
     {
-        _activeTasks--;
-        if (_activeTasks == 0)
-        {
-            _taskIdleInhibitor.UnInhibit();
-        }
+        _logger.LogDebug("TaskCompleted: {0} ({1})", e.Result.Name, e.Result.Status);
+        ReconcileTaskInhibitor();
     }
 
     private async void SyncMdns()
@@ -299,6 +340,9 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages, IDisposable
             _sessionManager.PlaybackProgress -= OnPlaybackProgress;
             _taskManager.TaskExecuting -= OnTaskExecuting;
             _taskManager.TaskCompleted -= OnTaskCompleted;
+
+            _taskReconcileTimer?.Dispose();
+            _taskReconcileTimer = null;
 
             _configurationManager.ConfigurationUpdated -= OnConfigurationUpdated;
             ConfigurationChanged -= OnConfigurationChanged;
